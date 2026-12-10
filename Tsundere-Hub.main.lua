@@ -31,6 +31,13 @@ local TossState = {
 	OcFlag = false,
 }
 
+local TreadmillState = {
+	AutoTrain = false,
+	AutoBoost2x = false,
+	TrainDelay = 0.2,
+	BoostScanDelay = 0.25,
+}
+
 local BackgroundDecalId = "rbxassetid://97868742631154"
 local CustomIconAssetId = "rbxassetid://135856677243320"
 local SettingsIconAssetId = "rbxassetid://7059346373"
@@ -160,7 +167,83 @@ local function keepTouchControlsVisible()
 	end
 end
 
-local function hideVirtualCursorVisuals()
+-- =========================================================================
+-- VIRTUAL MOUSE CONTROLLER (VISIBLE ONLY DURING BOOST 2X, HIDDEN AFTER)
+-- =========================================================================
+local VirtualMouseController = {}
+local vmGui = nil
+local vmPointer = nil
+
+local function ensureVirtualMouseGui()
+	if vmGui and vmGui.Parent then
+		return vmGui, vmPointer
+	end
+
+	local parentTarget = nil
+	pcall(function()
+		if gethui then
+			parentTarget = gethui()
+		end
+	end)
+	if not parentTarget then
+		parentTarget = CoreGui
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "TsundereVirtualMouseGui"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 150
+	gui.Enabled = false
+	gui.Parent = parentTarget
+
+	local pointer = Instance.new("Frame")
+	pointer.Name = "VirtualMouseCursor"
+	pointer.Size = UDim2.fromOffset(14, 14)
+	pointer.AnchorPoint = Vector2.new(0.5, 0.5)
+	pointer.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	pointer.BackgroundTransparency = 0.1
+	pointer.BorderSizePixel = 0
+	pointer.ZIndex = 151
+	pointer.Parent = gui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(1, 0)
+	corner.Parent = pointer
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(224, 58, 46)
+	stroke.Thickness = 2
+	stroke.Parent = pointer
+
+	vmGui = gui
+	vmPointer = pointer
+
+	registerCleanup(function()
+		if gui and gui.Parent then
+			gui:Destroy()
+		end
+		vmGui = nil
+		vmPointer = nil
+	end)
+
+	return vmGui, vmPointer
+end
+
+function VirtualMouseController.ShowAt(x, y)
+	local gui, pointer = ensureVirtualMouseGui()
+	pointer.Position = UDim2.fromOffset(x, y)
+	gui.Enabled = true
+	VirtualInputManager:SendMouseMoveEvent(x, y, game)
+end
+
+function VirtualMouseController.Hide()
+	if vmGui and vmGui.Parent then
+		vmGui.Enabled = false
+	end
+end
+
+local function hideOtherVirtualCursorVisuals()
 	local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
 	if not playerGui then return end
 
@@ -183,7 +266,7 @@ end
 local touchGuardConn = RunService.RenderStepped:Connect(function()
 	if ScriptDestroyed then return end
 	keepTouchControlsVisible()
-	hideVirtualCursorVisuals()
+	hideOtherVirtualCursorVisuals()
 end)
 registerCleanup(function()
 	if touchGuardConn then touchGuardConn:Disconnect() end
@@ -264,6 +347,117 @@ task.spawn(function()
 			pcall(executeTossCycle)
 			task.wait(TossState.TossDelay)
 		else
+			task.wait(0.2)
+		end
+	end
+end)
+
+-- =========================================================================
+-- TREADMILL LOGIC (AUTO TRAIN + AUTO BOOST 2X)
+-- =========================================================================
+local function getCurlBarPart()
+	local curlFx = workspace:FindFirstChild("CurlFx")
+	if not curlFx then return nil end
+	local curl1 = curlFx:FindFirstChild("Curl1")
+	if not curl1 then return nil end
+	local bar = curl1:FindFirstChild("Bar")
+	if bar and bar:IsA("BasePart") then
+		return bar
+	end
+	return curl1:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function triggerTouchOnPart(part, root)
+	if not part or not root then return end
+	if firetouchinterest then
+		pcall(firetouchinterest, root, part, 0)
+		task.wait(0.03)
+		pcall(firetouchinterest, root, part, 1)
+	else
+		root.CFrame = part.CFrame + Vector3.new(0, 2, 0)
+	end
+end
+
+local function runAutoTrainStep()
+	local root = getRootPart()
+	local bar = getCurlBarPart()
+	if root and bar then
+		triggerTouchOnPart(bar, root)
+	end
+end
+
+local function findBoost2xButton()
+	local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then return nil end
+
+	for _, gui in ipairs(playerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Enabled and gui.Name ~= "TouchGui" and gui.Name ~= WindowConfig.GuiName and gui.Name ~= "TsundereVirtualMouseGui" then
+			for _, desc in ipairs(gui:GetDescendants()) do
+				if (desc:IsA("TextButton") or desc:IsA("ImageButton")) and desc.Visible and desc.Active then
+					local nameLower = string.lower(desc.Name)
+					local textLower = desc:IsA("TextButton") and string.lower(desc.Text) or ""
+					local isBoost = string.find(nameLower, "boost", 1, true) or string.find(textLower, "boost", 1, true)
+					local is2x = string.find(nameLower, "2x", 1, true) or string.find(textLower, "2x", 1, true)
+					if isBoost and is2x then
+						return desc
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function runAutoBoost2xStep()
+	local boostBtn = findBoost2xButton()
+	if not boostBtn then
+		VirtualMouseController.Hide()
+		return
+	end
+
+	local pos = boostBtn.AbsolutePosition
+	local size = boostBtn.AbsoluteSize
+	if size.X <= 0 or size.Y <= 0 then
+		VirtualMouseController.Hide()
+		return
+	end
+
+	local x = pos.X + (size.X * 0.5)
+	local y = pos.Y + (size.Y * 0.5)
+
+	VirtualMouseController.ShowAt(x, y)
+	task.wait(0.05)
+
+	VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+	task.wait(0.04)
+	VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+
+	pcall(function()
+		ActRemote:FireServer("curlBoost", 2)
+	end)
+
+	VirtualMouseController.Hide()
+	keepTouchControlsVisible()
+end
+
+task.spawn(function()
+	while not ScriptDestroyed do
+		if TreadmillState.AutoTrain then
+			pcall(runAutoTrainStep)
+			task.wait(TreadmillState.TrainDelay)
+		else
+			task.wait(0.2)
+		end
+	end
+end)
+
+task.spawn(function()
+	while not ScriptDestroyed do
+		if TreadmillState.AutoBoost2x then
+			pcall(runAutoBoost2xStep)
+			task.wait(TreadmillState.BoostScanDelay)
+		else
+			VirtualMouseController.Hide()
 			task.wait(0.2)
 		end
 	end
@@ -1716,6 +1910,23 @@ local function attachTossContent(tossPage)
 	tossSection.Refresh()
 end
 
+local function attachTreadmillContent(treadmillPage)
+	local treadmillSection = createCollapsibleSection(treadmillPage, "TreadmillMainSection", "Treadmill", 1, true)
+
+	createFeatureToggleRow(treadmillSection.Body, "AutoTrainRow", "Auto Train", 1, false, function(enabled)
+		TreadmillState.AutoTrain = enabled
+	end)
+
+	createFeatureToggleRow(treadmillSection.Body, "AutoBoost2xRow", "Auto Boost 2x", 2, false, function(enabled)
+		TreadmillState.AutoBoost2x = enabled
+		if not enabled then
+			VirtualMouseController.Hide()
+		end
+	end)
+
+	treadmillSection.Refresh()
+end
+
 local function createDropdownRow(parent, name, labelText, items, order, onSelect)
 	local expanded = false
 	local selectedValue = items[1] and items[1].Name or ""
@@ -2152,9 +2363,11 @@ function MainMenuShell.Create(gui, config)
 
 	local switchRegistry = {}
 	local tossPage = createTabEntry(sidebarRefs, rightContentArea, activeTabTitle, "Toss", 1, true, switchRegistry)
-	local configPage = createTabEntry(sidebarRefs, rightContentArea, activeTabTitle, "Config", 2, false, switchRegistry)
+	local treadmillPage = createTabEntry(sidebarRefs, rightContentArea, activeTabTitle, "Treadmill", 2, false, switchRegistry)
+	local configPage = createTabEntry(sidebarRefs, rightContentArea, activeTabTitle, "Config", 3, false, switchRegistry)
 
 	attachTossContent(tossPage)
+	attachTreadmillContent(treadmillPage)
 	local configControls = attachConfigContent(configPage, config, rightStage, bgArtwork, bgDimmer)
 
 	local settingsRefs = SettingsMenu.Attach(gui, mainWindow, gearBtn, config)
@@ -2207,6 +2420,7 @@ function MainMenuShell.Create(gui, config)
 		TopBar = topBar,
 		RightContentArea = rightContentArea,
 		TossPage = tossPage,
+		TreadmillPage = treadmillPage,
 		ConfigPage = configPage,
 		ConfigControls = configControls,
 		BackgroundArtwork = bgArtwork,
